@@ -51,7 +51,7 @@ fIndFitnessWithAvCompetition(t, t0, s, a, μ, N) = exp( -(a-s)*(t-t0) )*( a*exp(
 """
 get size binned histogram from list of variant sizes.
 """
-function distbin(x_vid; bins::Int=25, xMin::Real=0, xMax::Union{Nothing,Real}=nothing, normalized::Bool=true)
+function distbin(x_vid; bins::Int=25, xMin::Real=0, xMax::Union{Nothing,Real}=nothing, normalized::Bool=true, verbose::Bool=false)
     isnothing(xMax) && (xMax = maximum(x_vid)+0.01)
     _xEdge = range(xMin, xMax, bins+1)
     dx = Float64(_xEdge.step)
@@ -62,6 +62,14 @@ function distbin(x_vid; bins::Int=25, xMin::Real=0, xMax::Union{Nothing,Real}=no
     for x in x_vid[inRange_vid]
         k = ((x-xMin)/dx |> floor |> Int) + 1
         n_x[k] += 1
+    end
+    if verbose #! debug
+        println("distbin::n_x: ", n_x)
+        println("distbin::dx: ", dx)
+        println("distbin::xMin: ", xMin)
+        println("distbin::xMax: ", xMax)
+        println("distbin::x_vid: ", x_vid)
+        println("distbin::inRange_vid", inRange_vid)
     end
     normalized && (n_x .*= dx/sum(inRange_vid))
     return _xEdge, n_x

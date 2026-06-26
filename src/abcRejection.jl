@@ -1,16 +1,6 @@
 module ABCRejection
 
-using Random
-using Distributions
-include("competitiveSelection.jl")
-using .CompetitiveSelection
-include("analysisTools.jl")
-using .AnalysisTools
-include("dataStructuring.jl")
-using .DataStructuring
-using DifferentialEquations
-using Distances
-using Statistics
+using Random, Distributions, Distances, Statistics
 
 export runABCParticles, runParticle, testABCParticles, testParticle
 
@@ -20,15 +10,15 @@ struct Particle{T}
     simResults::T
 end
 
-function runABCParticles(runModelSim::Function, priorDists_pid::NamedTuple, nParticles::Integer, ctrlParams::Dict; verbose::Bool=false)
+function runABCParticles(runModelSim::Function, priorDists_pid::NamedTuple, nParticles::Integer, ctrlParams::Dict; verbose::Bool=false, randParams::Bool=true)
     particle_tid = Vector{Particle}(undef, nParticles)
     for tid in 1:nParticles
-        particle_tid[tid] = runParticle(runModelSim, priorDists_pid, ctrlParams; verbose)
+        particle_tid[tid] = runParticle(runModelSim, priorDists_pid, ctrlParams; verbose, randParams)
     end
     return particle_tid
 end
 
-function runParticle(runModelSim::Function, pDist_pid::NamedTuple, ctrlParams::Dict; verbose::Bool=false, randParams::Bool=true)
+function runParticle(runModelSim::Function, pDist_pid::NamedTuple, ctrlParams::Union{Dict, NamedTuple}; verbose::Bool=false, randParams::Bool=true)
 
     pVal_pid = 
         if randParams
@@ -52,18 +42,32 @@ end
 
 function getParticleDistancesPerMetric(
         distDataVSim::Function,
-        particle_tid::Vector,
+        particle_tid::AbstractVector,
         dataMetrics;
         nMetrics::Union{Nothing,Int}=nothing
     )
     if isnothing(nMetrics) nMetrics=length(dataMetrics) end
     distance_tid_mid = Array{Float64,2}(undef, length(particle_tid), nMetrics)
     for (tid, particle) in enumerate(particle_tid)
-        distance_tid_mid[tid, :] = distDataVSim(particle.simResults, dataMetrics) |> collect
+        distance_tid_mid[tid, :] .= distDataVSim(particle.simResults, dataMetrics) |> collect
     end
     return distance_tid_mid
 end
 
+"""
+    rankABCParticlesJointQuantiles(
+        distDataVSim::Function,
+        particle_tid::Vector,
+        dataMetrics;
+        nMetrics::Union{Nothing,Int}=nothing,
+        verbose=false,
+    )
+
+Rank the particles according to their distance from the data in ascending order (first particle is closest).
+
+`distDataVSim(particle.simResults, dataMetrics)`: Function to measure the distance between a single particle and the data. It must take two arguments, the first being the the `simResults` saved in each `particle` and the second the being all metrics of the data to which the particle is being compared.
+
+"""
 function rankABCParticlesJointQuantiles(
         distDataVSim::Function,
         particle_tid::Vector,
@@ -148,7 +152,6 @@ end
 
 function runABC(runModelSim::Function, compareDataVSim::Function, priorDists_pid::NamedTuple, dataMetrics, ctrlParams::Dict, nParticles)
 
-    # priorDists_pid = (s=Uniform(1,2),σ=Uniform(1,2),μ=Uniform(1,2))
     particle_tid = runABCParticles(runModelSim, priorDists_pid, ctrlParams, nParticles)
 
     accepted_tid = testABCParticles(compareDataVSim, particles_tid, dataMetrics, ctrlParams[:thresholds])

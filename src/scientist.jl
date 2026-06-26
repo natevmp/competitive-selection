@@ -237,6 +237,16 @@ function drawVariantsWithPriority(
     return vid_vidS # variant ID's of sampled variants
 end
 
+"""
+    Sample trajectories from a single simulated solution.
+    Return _t, x_t_vidS
+    t           = first timepoint to sample at
+    tStep       = length of timesteps at which successive measurements are made
+    nTimeSteps  = total number of measurements per trajectory
+    freqCutoff  = ignore variants below this value
+    s_vid       = if passed, variant innate fitness will be used to determine sampling priority
+    sortBias    = determines the tendency of the sampler to bias towards the fittest mutants
+"""
 function sampleSimTrajectories(sol::RODESolution, t::Real;
     tStep=1.,
     nTimeSteps::Int=4,
@@ -268,6 +278,50 @@ function sampleSimTrajectories(sol::RODESolution, t::Real;
     return _t, x_t_vidS
 end
 
+"""
+    Sample trajectories from a single simulated solution, using x_t_vid as input. This is still kind of janky because times need to equal indices. Use with caution.
+    Return _t, x_t_vidS
+    t           = first timepoint to sample at. Must be int with index t+1
+    tStep       = length of timesteps at which successive measurements are made. Must also be int.
+    nTimeSteps  = total number of measurements per trajectory
+    freqCutoff  = ignore variants below this value
+    s_vid       = if passed, variant innate fitness will be used to determine sampling priority
+    sortBias    = determines the tendency of the sampler to bias towards the fittest mutants
+"""
+function sampleSimTrajectories(x_t_vid,
+    t::Int; # timepoint of first measurement (also index of x_t_vid)
+    tStep::Int=1,
+    nTimeSteps::Int=4,
+    freqCutoff=0.01,
+    nVarsMax::Union{Nothing,Int}=nothing,
+    s_vid::Union{Vector{Float64},Nothing}=nothing, # if passed, variant innate fitness will be used to determine sampling priority
+    sortBias::Real=0, # determines the tendency of the sampler to bias towards the fittest mutants. Only applies when s_vid is passed.
+    verbose::Bool=false
+    )
+    obs_vid = x_t_vid[t+1,:] .>= freqCutoff
+    if verbose
+        println("total variants: ", length(obs_vid))
+        println("observable variants:", sum(obs_vid))
+    end
+    vidO_vidS = 
+        if isnothing(s_vid)
+            drawVariantsRandomly(sum(obs_vid), nVarsMax)
+        else
+            verbose && println("drawing variants with priority bias=$(sortBias)...")
+            drawVariantsWithPriority(s_vid[obs_vid], nVarsMax, sortBias)
+        end
+    _t = range(t; length=nTimeSteps, step=tStep)
+    x_t_vidS = Array{Float64,2}(undef, nTimeSteps, length(vidO_vidS))
+
+    for (i,tt) in enumerate(_t)
+        # for (j,x) in enumerate(sol(tt)[obs_vid][vidO_vidS])
+        for (j,x) in enumerate(x_t_vid[tt,obs_vid][vidO_vidS])
+            x_t_vidS[i,j] = x
+        end
+    end
+    return _t, x_t_vidS
+end
+
 struct StepUniform <: Sampleable{Univariate,Continuous}
     edges::Vector{Float64}
     counts::Vector{Int64}
@@ -279,7 +333,7 @@ function Base.rand(rng::AbstractRNG, d::StepUniform)
     return sample
 end
 
-function fitSamplesGrowth(solEns::Union{EnsembleSolution,Vector{T}} where T, params::Dict;
+function fitSamplesGrowth(solEns::Union{EnsembleSolution,Vector{T}} where T<:RODESolution, params::Dict;
         tMeasure::Union{Real,Tuple{Real, Real},Tuple{AbstractArray,AbstractArray}}=(50,80), # time measurement range
         timeLimit=1.0,
         nTimeSteps=4,
@@ -301,7 +355,7 @@ function fitSamplesGrowth(solEns::Union{EnsembleSolution,Vector{T}} where T, par
     # first measurement time of every patient
     t_pid = let
         if length(tMeasure)<2
-            tMeasure
+            tMeasure*ones(length(solEns))
         elseif eltype(tMeasure) <: Real #in this case draw from uniform with boundaries given by `tMeasure`
             rand(length(solEns)).*(tMeasure[2]-tMeasure[1]).+tMeasure[1]
         else
@@ -323,6 +377,79 @@ function fitSamplesGrowth(solEns::Union{EnsembleSolution,Vector{T}} where T, par
             freqCutoff,
             nVarsMax,
             s_vid = !isnothing(s_vid_Sim) ? s_vid_Sim[j] : nothing,
+            sortBias,
+            verbose,
+        )
+        verbose && println("detected variants: ", size(x_t_cid,2))
+        for cid in axes(x_t_cid, 2)
+            vaf_t = x_t_cid[:, cid]/2
+            # make sure vaf>0.5 and vaf<0 cases are taken care of
+            for (tid,vaf) in enumerate(vaf_t)
+                if vaf>=0.5
+                    vaf_t[tid] = 0.49999
+                elseif vaf<=0
+                    vaf_t[tid] = 0.000001
+                end
+            end
+            cov_t = fill(1000, length(_t))
+            push!(dfVid,
+                Dict(
+                    :_t=>_t,
+                    :vaf_t=>vaf_t,
+                    :cov_t=>cov_t
+                )
+            )
+        end
+    end
+    # DataStructuring.fitVariantsData!(dfVid, Nf)
+    DataStructuring.fitAllModels!(dfVid, Nf; errorQuantile)
+    return dfVid
+end
+
+function fitSamplesGrowth(x_t_vid_SidNC::Vector{Matrix{T}} where T<:Real, params::Dict;
+        tMeasure::Real,
+        nTimeSteps=4,
+        tStep=1.,
+        errorQuantile=0.99,
+        freqCutoff=0.01,
+        nVarsMax=4,
+        s_vid_Sim::Union{Nothing,Vector{Vector{Float64}}}=nothing, # if passed, variant innate fitness will be used to determine sampling priority
+        sortBias::Real=0., # determines the tendency of the sampler to bias towards the fittest mutants
+        verbose::Bool=false,
+    )
+    nSims = length(x_t_vid_SidNC)
+    Nf = params[:N]
+    dfVid = DataFrame(
+        _t=AbstractVector{Real}[],
+        vaf_t=Vector{Float64}[],
+        cov_t=Vector{Int64}[]
+    )
+
+    # first measurement time of every patient
+    t_pid = let
+        if length(tMeasure)<2
+            tMeasure*ones(Int, nSims)
+        elseif eltype(tMeasure) <: Real #in this case draw from uniform with boundaries given by `tMeasure`
+            rand(nSims).*(tMeasure[2]-tMeasure[1]).+tMeasure[1]
+        else
+            dist = StepUniform(tMeasure[1],tMeasure[2])
+            rand(dist, nSims)
+        end
+    end
+    if verbose
+        println("t_pid: ")
+        display(t_pid)
+    end
+    # sample simulation and fit variants
+    for (sid,x_t_vid) in enumerate(x_t_vid_SidNC)
+        t = t_pid[sid] # first measurement time point
+        _t, x_t_cid = sampleSimTrajectories(
+            x_t_vid, t;
+            tStep,
+            nTimeSteps,
+            freqCutoff,
+            nVarsMax,
+            s_vid = !isnothing(s_vid_Sim) ? s_vid_Sim[sid] : nothing,
             sortBias,
             verbose,
         )
@@ -375,15 +502,21 @@ function sampleFreqFromFreq(x, coverage)
 end
 
 """
-    sampleSimIDsTimepoint(sim::RODESolution, t::Real, nSamples::Int, coverage::Int; fMin::Float64=0., fMax::Float64=1.)
+    function sampleSimTimepoints(sim::RODESolution, _t::AbstractVector, nSamples::Int, coverage::Int; 
+        fMin::Float64=0.,
+        fMax::Float64=1.,
+        s_vid::Union{Nothing, AbstractVector{Float64}}=nothing,
+        sortBias::Real=0.,
+    )
 
-Sample variant trajectories from a single simulation with binomial sampling on the VAFs at times `_t`. Returns the variant id's `vid_j` of the observed variants, with a maximal length of `nSamples`.
+Sample variant trajectories from a single simulation with binomial sampling on the VAFs at times `_t`. Returns the size trajectories of the observed variants `x_t_VidSampled`, with a maximal length of `nSamples`.
 """
 function sampleSimTimepoints(sim::RODESolution, _t::AbstractVector, nSamples::Int, coverage::Int; 
         fMin::Float64=0.,
         fMax::Float64=1.,
         s_vid::Union{Nothing, AbstractVector{Float64}}=nothing,
         sortBias::Real=0.,
+        verbose::Bool=false,
     )
     # `x`∈[0,1]; not to be confused with `vaf`∈[0,0.5]
     x_vid_T = sim(_t)
@@ -406,6 +539,10 @@ function sampleSimTimepoints(sim::RODESolution, _t::AbstractVector, nSamples::In
         j+=1
         x_t_VidSampled[j] = xObs_t
         j==nSamples && break
+    end
+    if verbose #! debug
+        println("sampleSimTimepoints::any(obs_vid): ", any(obs_vid))
+        println("sampleSimTimepoints::vidO_vidS: ", vidO_vidS)
     end
     if j<nSamples
         return x_t_VidSampled[1:j]
@@ -512,7 +649,8 @@ function fitTrajectoriesFitness(
         solEns,
         s_vid_Sid::Vector{Vector{Float64}},
         ctrlParams;
-        sortBias=0.
+        sortBias=0.,
+        verbose::Bool=false
     )
     _t = range(tMeasure-(ctrlParams[:nTimeSteps]*ctrlParams[:tStep])/2, tMeasure+(ctrlParams[:nTimeSteps]*ctrlParams[:tStep])/2, length=ctrlParams[:nTimeSteps])
     if _t[end] > solEns[1].t[end]
@@ -532,17 +670,29 @@ function fitTrajectoriesFitness(
             # s_vid=simArgs[i,:s_vid],
             s_vid=s_vid_Sid[i],
             sortBias,
+            verbose,
             )./2
         vNext += length(vaf_t_VidSimCur)
         vaf_t_Vid[vCur:vNext-1] .= vaf_t_VidSimCur
         vCur = vNext
     end
+    # if simulations have not enough detectable variants some trajectories will be unassigned
+    # nVarsTotal = findfirst(i->!isassigned(vaf_t_Vid,i), eachindex(vaf_t_Vid))
+    nVarsTotal = vCur-1
+
     # ---- fit growth functions to trajectories ------ 
     models=["positive logistic", "negative logistic", "constant"]
-    s_vid = DataStructuring.fitModelsLightweight((@view vaf_t_Vid[1:vCur-1]), _t, fill(ctrlParams[:coverage],length(_t)), ctrlParams[:params][:N], models; errorQuantile=ctrlParams[:sQError]
+    s_vid = DataStructuring.fitModelsLightweight((@view vaf_t_Vid[1:nVarsTotal]), _t, fill(ctrlParams[:coverage],length(_t)), ctrlParams[:params][:N], models; errorQuantile=ctrlParams[:sQError]
     )
+    if all(ismissing.(s_vid)) # no detectable variants is equivalent to no detectable fitness
+        s_vid = [0.,]
+    end
+    if verbose #! debug
+        println("fitTrajectoriesFitness::vaf_t_Vid: ", vaf_t_Vid)
+        println("fitTrajectoriesFitness::s_vid: ", s_vid)
+    end
     # ---- construct fitness distribution ----
-    __, nVars_s = AnalysisTools.distbin(collect(skipmissing(s_vid)); bins=ctrlParams[:sBins], xMin=ctrlParams[:sFitBounds][1], xMax=ctrlParams[:sFitBounds][2], normalized=true)
+    __, nVars_s = AnalysisTools.distbin(collect(skipmissing(s_vid)); bins=ctrlParams[:sBins], xMin=ctrlParams[:sFitBounds][1], xMax=ctrlParams[:sFitBounds][2], normalized=true, verbose=verbose)
     return nVars_s
 end
 
@@ -580,12 +730,16 @@ function runModelSimFixedFitness(paramsABC, ctrlParams)
     runModelSim(paramsABC, ctrlParams)
 end
 
+## ----------------------------------------
+#region - ABC modelfitting
+
+
 """
     runModelSim(paramsABC)
 
 Perform a run of the model simulations to obtain a single particle with parameter set `paramsABC`.
 """
-function runModelSim(paramsABC, ctrlParams)
+function runModelSim(paramsABC, ctrlParams; debug::Bool=false)
     modelParams = deepcopy(ctrlParams[:params])
     # for pName in keys(paramsABC)
     for (pName, pVal) in pairs(paramsABC)
@@ -599,8 +753,9 @@ function runModelSim(paramsABC, ctrlParams)
     end
 
     # run model sims
-    model = GammaSelectionModel(modelParams[:s], modelParams[:σ], modelParams[:q])
-    solEns, simArgs = evolvePopSim(modelParams, model; runs=ctrlParams[:simRuns], noDiffusion=false)
+    selection = GammaSelectionModel(modelParams[:s], modelParams[:σ], modelParams[:q])
+    growthModel = FixedSizeGrowthModel(selection)
+    solEns, simArgs = evolvePopSim(modelParams, growthModel; runs=ctrlParams[:simRuns], noDiffusion=false)
     tMeasure = (ctrlParams[:tBounds][1]+ctrlParams[:tBounds][2])/2
     parentVid_vid_Sid = simArgs[!, :parentId_vid]
     ctrlParams[:params] = modelParams
@@ -620,6 +775,11 @@ function runModelSim(paramsABC, ctrlParams)
         ctrlParams;
         sortBias=sortBias,
     )
+    
+    #! ---- debug ----
+    if debug
+        jldsave("debug.jld2"; tMeasure, solEns, simArgs, ctrlParams, sortBias)
+    end
 
     # ============ logistic fitness fitting ============
     nVars_s = fitTrajectoriesFitness(
@@ -753,6 +913,69 @@ function checkConstraintsDetectableVariants((nSim_f, nSim_s, nVars_t), tEarly, (
     (nVarsLate>=lBoundLate) && (nVarsLate<=uBoundLate)
 end
 
+#endregion
+
+## ----------------------------------------
+#region - ABC gene fitting
+
+"""
+    runSimParticle(abcParams, ctrlParams)
+
+Run a single simulation with tracker variant inserted at time `t0` and fitness `s`.
+
+`abcParams`: a `NamedTuple` containing the varied parameters of the ABC. \n 
+`ctrlParams`: a `NamedTuple` containing the `simParams` and a number of attempts `expRuns` to run the experiment (in case the tracker is not detectable)
+
+"""
+function runTrackerSimParticle(abcParams, ctrlParams)
+    @unpack t0, s = abcParams
+    # tMature = if haskey(abcParams, :tMature)
+    #         params[:tMature]
+    #     else
+    #         0.
+    # end
+    # _t = range(Int(ceil(tMature)),ctrlParams.simParams[:T])
+    # x_t = Vector{Float64}(undef,length(_t))
+    for run in 1:ctrlParams.expRuns
+        solEns, simArgs = CompetitiveSelection.evolvePopSim(
+            ctrlParams.simParams;
+            _trackerVariant=[(t0, s),],
+            runs=1,
+            growthPhase=ctrlParams.growthPhase,
+        )
+        trackerID = simArgs[1,:_trackerID][1]
+        # perform measurements
+        x_t = [xT_vid[trackerID] for xT_vid in solEns[1].u]
+        if x_t[end] > 0
+            _t = solEns[1].t
+            return _t, x_t
+        end
+    end
+    println("Warning: no detectable variant found with t0=$(round(t0, digits=2)) and s=$(round(s,digits=2))")
+    return nothing
+end
+
+"""
+    distanceTrackerTrajectoryDataVSim(simResults, dataMetrics)
+
+Get the euclidean distance between the trajectories of a tracker variant of a simulation stored in `simResults` and another trajectory stored in `dataMetrics`.
+
+`simResults`: Tuple of `_tt` and `xSim_tt`, respectively the timepoints and variant sizes of the simulation. \n
+`dataMetrics`: Tuple of `_t` and `xData_t`, respectively the timepoints and variant sizes of the comparison data.
+"""
+function distanceTrackerTrajectoryDataVSim(simResults, dataMetrics)
+    _tt, xSim_tt = simResults
+    _t, xData_t = dataMetrics
+    # tDataInd_tt = (Int∘round).(_t) .+ 1 #! this only works if _tt is integer steps [0,1,2,...]
+    # xSim_t = xSim_tt[tDataInd_tt]
+    xSimLinearInterp_tt = linear_interpolation(_tt, xSim_tt)
+    xSim_t = xSimLinearInterp_tt.(_t)
+    # return euclidean(xData_t, xSim_t)
+    return Distances.rmsd(xData_t, xSim_t)
+end
+
+#endregion
+
 
 ## ----------------------------------------
 #region - Plotting AnalysisTools
@@ -768,7 +991,7 @@ function simResultArray(sol::RODESolution)
     return _t, size_t_vid
 end
 
-function mullerPlotArgs(sol::RODESolution, detectThreshold)
+function mullerPlotArgs0(sol::RODESolution, detectThreshold)
     _t, size_t_vid = simResultArray(sol)
     visible_vid = [any(size_t_vid[:,vid] .> detectThreshold) for vid in eachindex(sol[1])]
     visible_vid0 = prepend!(copy(visible_vid), [true,])
@@ -779,6 +1002,18 @@ function mullerPlotArgs(sol::RODESolution, detectThreshold)
     n_t_vid0[:,1] = [1-sum(n_t_vid0[t,2:end]) for t in 1:size(n_t_vid0,1)]
     n_t_vid0[findall(x->x<0, n_t_vid0)] .= 0
     return n_t_vid0, visible_vid0
+end
+
+function mullerPlotArgs(sol::RODESolution, detectThreshold)
+    _t, size_t_vid = simResultArray(sol)
+    visible_vid = [any(size_t_vid[:,vid] .> detectThreshold) for vid in eachindex(sol[1])]
+    # visible_vid0 = prepend!(copy(visible_vid), [true,])
+    n_t_vid = Array{Float64,2}(undef, length(_t), length(sol[1]))
+    for i in 1:length(sol[1])
+        n_t_vid[:,i] = [solT[i] for solT in sol.u]
+    end
+    n_t_vid[findall(x->x<0, n_t_vid)] .= 0
+    return n_t_vid, visible_vid
 end
 
 #endregion

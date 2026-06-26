@@ -60,7 +60,8 @@ function structureData!(df::DataFrame)
     df[!,:TOTALcount] .= fixArrTypeToType(df[!,:TOTALcount], Int64)
     df[!,:WTcount] .= fixArrTypeToType(df[!,:WTcount], Int64)
     df[!,:MUTcount_Xadj] .= fixArrTypeToType(df[!,:MUTcount_Xadj], Float64)
-    df[!,:aaChange] = aminoAcidChangeFilter(df."AAChange.refGene")
+    # df[!,:aaChange] = aminoAcidChangeFilter(df."AAChange.refGene")
+    df[!,:aaChange] = df."AAChange.refGene"
     return nothing
 end
 
@@ -257,6 +258,24 @@ function fitLogCompGrowthMLE(_t, vaf_t, nCov_t, Nf; timeLimit=1.0)
 end
 
 """
+    extractProteinChange(aaChangeStr)
+
+Extract the protein change from the aaChange string. Returns a list of all possible protein changes.
+"""
+function extractProteinChange(aaChangeStr)
+    proteinChange_pid = String[]
+    for m in eachmatch(r"p\.\w+(,|$)", aaChangeStr)
+        # Remove the trailing comma if present
+        if endswith(m.match, ",")
+            push!(proteinChange_pid, m.match[1:end-1])  # Remove the comma
+        else
+            push!(proteinChange_pid, m.match)  # Keep the match as it is
+        end
+    end
+    return proteinChange_pid
+end
+
+"""
     sortDataPerVariant(df)
 
 Create a new DataFrame `dfVid` from the original Fabre data, whereby the rows correpond to the distinct variants observed. I.e. each row describes a single variant trajectory.
@@ -272,6 +291,8 @@ function sortDataPerVariant(df::DataFrame)
         n_t=Vector{Float64}[], # mutation counts
         vid=Int16[], # variant id number
         aaChange=String[], # amino acid change identifier
+        pChange=Vector{String}[], # protein change identifier
+        type=String[], # mutation type
     )
     vidCur::Int16 = 0
     for pid in _pid
@@ -285,8 +306,6 @@ function sortDataPerVariant(df::DataFrame)
                 "AAChange.refGene" => ref->ref.==vid,
                 "SardID" => s->s.==pid,
             )
-            
-            
             length( findall((v->v>0).(subDf[:,:VAF]) )) < 2 && continue #skip variant if only 1 non-zero VAF measured
             t0Ind = findfirst(subDf[:,:VAF].>0) # get first timepoint where the variant is detected
             length(subDf[t0Ind:end,:Age]) < 3 && continue # skip variant if less than 3 datapoints
@@ -303,7 +322,9 @@ function sortDataPerVariant(df::DataFrame)
             gene = subDf[1,:Gene]
             vid = vidCur
             aaChange = subDf[1,:aaChange]
-            push!(dfVid, (_t, vaf_t, pid, gene, cov_t, n_t, vid, aaChange))
+            pChange = extractProteinChange(aaChange)
+            type = subDf[1, :Type]
+            push!(dfVid, (_t, vaf_t, pid, gene, cov_t, n_t, vid, aaChange, pChange, type))
         end
     end
     return dfVid
@@ -422,17 +443,23 @@ end
 """
     binVariantParamTime(age_vid, p_vid; bins::Int=20) -> _tBinEdge, p_vid_TBin
 
-Bin variant estimated logistic growth rates `λ_vid` measured at times `age_vid` in time-spaced bins. 
+Bin variant estimated parameter `p_vid` measured at times `age_vid` in time-spaced bins. 
 """
-function binVariantParamTime(age_vid, p_vid; bins::Int=20)
-    _tBinEdge = range(minimum(age_vid),maximum(age_vid)+1, length=bins+1)
+function binVariantParamTime(age_vid, p_vid; timerange::Union{Nothing,Tuple}=nothing, bins::Int=20)
+    _tBinEdge = 
+        if isnothing(timerange)
+            range(minimum(age_vid), maximum(age_vid)+1, length=bins+1)
+        else
+            range(timerange[1],timerange[2], length=bins+1)
+        end
     _tBin = _tBinEdge[1:end-1] .+ Float64(_tBinEdge.step)/2
-    p_vid_TBin = [eltype(p_vid)[] for i in eachindex(_tBin)]
+    p_vidBin_TBin = [eltype(p_vid)[] for tid in eachindex(_tBin)]
     for (vid,t) in enumerate(age_vid)
         tBin = 1 + floor((t-_tBinEdge[1])/Float64(_tBinEdge.step)) |> Int
-        push!(p_vid_TBin[tBin], p_vid[vid])
+        if tBin > length(p_vidBin_TBin) continue end
+        push!(p_vidBin_TBin[tBin], p_vid[vid])
     end
-    return _tBinEdge, p_vid_TBin
+    return _tBinEdge, p_vidBin_TBin
 end
 
 """
@@ -452,12 +479,12 @@ end
 Compute the mean of a fitted parameter at binned timespans from variant measure times `age_vid`.
 Return the bin midpoints `_tBin` and mean growth rates per bin `vafAv_tBin`.
 """
-function meanVariantParamTime(age_vid, p_vid; bins::Int=20)
-    _tBinEdge, p_vid_TBin = binVariantParamTime(age_vid, p_vid; bins=bins)
+function meanVariantParamTime(age_vid, p_vid; timerange::Union{Nothing, Tuple}=nothing, bins::Int=20)
+    _tBinEdge, p_vidBin_TBin = binVariantParamTime(age_vid, p_vid; timerange=timerange, bins=bins)
     _tBin = _tBinEdge[1:end-1] .+ Float64(_tBinEdge.step)/2
     pAv_tBin = Vector{Float64}(undef, length(_tBin))
-    for i in eachindex(p_vid_TBin)
-        pAv_tBin[i] = mean(p_vid_TBin[i])
+    for tid in eachindex(p_vidBin_TBin)
+        pAv_tBin[tid] = mean(p_vidBin_TBin[tid])
     end
     return _tBin, pAv_tBin
 end
@@ -539,11 +566,11 @@ end
 
 ## =================================================================
 
-function fitAllModels!(dfVid::DataFrame, Nf::Real, models::Vector{String}=["positive logistic", "negative logistic", "constant"]; errorQuantile=0.99)
+function fitAllModels!(dfVid::DataFrame, Nf::Real, models::Vector{String}=["positive logistic", "negative logistic", "constant"], sampling::String="binomial"; errorQuantile=0.99)
     nVars = size(dfVid,1)
 
     dfVid.fitType = Vector{String}(undef, nVars)
-    dfVid.ρ = Vector{Float64}(undef, nVars)
+    dfVid.ρ = Vector{Float64}(undef, nVars) # spearman correlation
     dfVid._tt = Vector{
         StepRangeLen{Float64, Base.TwicePrecision{Float64}, Base.TwicePrecision{Float64}}
     }(undef, nVars)
@@ -553,6 +580,9 @@ function fitAllModels!(dfVid::DataFrame, Nf::Real, models::Vector{String}=["posi
     dfVid.vafThQu_t = Vector{Vector{Float64}}(undef, nVars)
     dfVid.fit_t = Vector{Vector{Bool}}(undef, nVars)
     dfVid.goodFit = Vector{Bool}(undef, nVars)
+    if sampling=="beta binomial"
+        dfVid.BetaBinomAlpha = Vector{Float64}(undef, nVars)
+    end
 
     modelVars = Symbol[]
     for name in models
@@ -560,13 +590,12 @@ function fitAllModels!(dfVid::DataFrame, Nf::Real, models::Vector{String}=["posi
     end
     # varNames = [:γ, :t0, :x0, :xF, :x]
     varNames = unique(modelVars)
-    unique
     for varName in varNames
         dfVid[:, varName] = Vector{Union{Missing,Float64}}(missing, nVars)
     end
 
     @showprogress for dfVCur in eachrow(dfVid)
-        _models = [createModelFromName(model) for model in models]
+        _models = [createModelFromName(model, sampling) for model in models]
         llh_model = [fitGrowthModel!(dfVCur[:_t], dfVCur[:vaf_t], dfVCur[:cov_t], Nf, model)
             for model in _models]
         llhMax, indMax = findmax(llh_model)
@@ -578,11 +607,15 @@ function fitAllModels!(dfVid::DataFrame, Nf::Real, models::Vector{String}=["posi
             dfVCur[param] = getfield(modelFit.shape, param)
         end
 
+
         dfVCur[:_tt] = range(dfVCur[:_t][1],dfVCur[:_t][end], length=25)
         dfVCur[:vafTh_tt] = predict(dfVCur[:_tt], modelFit.shape)
         dfVCur[:vafTh_t] = predict(dfVCur[:_t], modelFit.shape)
         dfVCur[:vafThQl_t], dfVCur[:vafThQu_t], dfVCur[:fit_t] = testFit(dfVCur[:vaf_t], dfVCur[:vafTh_t], dfVCur[:cov_t], errorQuantile)
         dfVCur[:goodFit] = all(dfVCur[:fit_t])
+        if sampling=="beta binomial"
+            dfVCur[:BetaBinomAlpha] = modelFit.sampling.α
+        end
     end
 end
 
@@ -590,10 +623,10 @@ end
     Fits the input variant sizes `vaf_t_Vid` at times `_t`, measured with coverage `nCov_t` to the models specified in `models`. All logistic models transition between `0` and `0.5`.
     Returns vector of fitted selective advantages `s_vid`. Fits that do not succeed are given a `missing` value.
 """
-function fitModelsLightweight(vaf_t_Vid, _t, cov_t, Nf::Real, models::Vector{String}=["positive logistic", "negative logistic", "constant"]; errorQuantile=0.99 )
+function fitModelsLightweight(vaf_t_Vid, _t, cov_t, Nf::Real, models::Vector{String}=["positive logistic", "negative logistic", "constant"], sampling::String="binomial"; errorQuantile=0.99 )
     s_vid = Vector{Union{Missing,Float64}}(undef, length(vaf_t_Vid))
     for (i,vaf_t) in enumerate(vaf_t_Vid)
-        _models = [createModelFromName(model) for model in models]
+        _models = [createModelFromName(model, sampling) for model in models]
         llh_model = [fitGrowthModel!(_t, vaf_t, cov_t, Nf, model)
             for model in _models]
         llhMax, indMax = findmax(llh_model)
@@ -607,32 +640,54 @@ function fitModelsLightweight(vaf_t_Vid, _t, cov_t, Nf::Real, models::Vector{Str
 end
 
 """
-    Fits the input variant sizes `vaf_t` at times `_t`, measured with coverage `nCov_t` to the model specified in `model`. 
+    Fits the input variant sizes `vaf_t` at times `_t`, measured with coverage `nCov_t` to the model specified in `model`, assuming binomial sampling.
 """
 function fitGrowthModel!(_t, vaf_t, nCov_t, Nf, model::ModelFit; timeLimit=1.0)
     
     # round because X-chromosome mutations can be at half integer abundance
-    X_t = round.(vaf_t.*nCov_t) .|> Int #! we need a better correction for the X chromosome later on
+    X_t = round.(vaf_t.*nCov_t) .|> Int #! we need a better correction for the X chromosome!
 
     initial_β = setInitialParamsMLE!(model, _t, vaf_t, Nf)
 
-    function logprobX(X, t, n, β)
-        p = fLogModel(t,β,model)
-        if p <= 0 || p > 1 || isnan(p)
-            p = 1E-20
+    function negLogllh(β, p)
+        logllhTot = 0
+        for i in eachindex(_t)
+            logllhTot += logprobX(X_t[i], _t[i], nCov_t[i], β, model)
         end
-        logpdf(Binomial(n, p), X)
+        return -logllhTot
     end
-    logllh(β, p) = 
-        -([logprobX(X_t[i], _t[i], nCov_t[i], β) for i in eachindex(_t)] |> sum)
-
+    
     lcons, ucons = boundsMLE(model, _t, vaf_t)
-    optprob = OptimizationFunction(logllh, Optimization.AutoForwardDiff())
+    optprob = OptimizationFunction(negLogllh, Optimization.AutoForwardDiff())
     prob = Optimization.OptimizationProblem(optprob, initial_β, lb=lcons, ub=ucons)
     sol = solve(prob, BBO_adaptive_de_rand_1_bin_radiuslimited())
     addFitParams!(model, sol.u)
-    logllhFit =  - logllh(sol.u, 0)
+    logllhFit = -negLogllh(sol.u, 0)
     return logllhFit
+    # using AIC instead of MLE:
+    # negAic =  2*length(initial_β) - 2(-negLogllh(sol.u, 0))
+    # return -negAic
+end
+
+function logprobX(X, t, n, β, model::ModelFit{<:ModelShape,<:ExpansionType, BinomialSampling})
+    p = fLogModel(t,β,model)
+    if p <= 0 || p > 1 || isnan(p)
+        p = 1E-20
+    end
+    logpdf(Binomial(n, p), X)
+end
+
+function logprobX(X, t, n, β, model::ModelFit{<:ModelShape,<:ExpansionType, BetaBinomialSampling})
+    p = fLogModel(t, β[1:end-1], model)
+    # if p <= 0 || p > 1 || isnan(p)
+    #     p = 1E-20
+    #     println("model:", model)
+    #     println("p: ", p)
+    #     println("β: ", β)
+    #     println("t: ", t)
+    # end
+    logpdf( BetaBinomial(n, β[end], (1/p-1)*β[end]), X )
+    # logpdf( BetaBinomial(n, β[end]*p/(1-p), β[end]), X )
 end
 
 function testFit!(dfVid::DataFrame, errorQuantile)

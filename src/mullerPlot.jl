@@ -3,45 +3,61 @@ module MullerPlot
 export mullerBounds, buildFamilyArray, variantBirthTimes
 
 function buildFamilyArray(parentVid_vid::Vector{T} where T<:Integer)
-    childVid_child_Vid0 = [Int64[] for _ in 1:(length(parentVid_vid)+1)]
-    for (vid, parId) in enumerate(parentVid_vid)
-        push!(childVid_child_Vid0[1+parId], vid)
+    vid_child_Vid0 = [Int64[] for _ in 1:(length(parentVid_vid)+1)]
+    for (vid, parentVid) in enumerate(parentVid_vid)
+        push!(vid_child_Vid0[parentVid], vid+1)
     end
-    return childVid_child_Vid0
+    return vid_child_Vid0
 end
 
-function sizeVariantRec(vid, n_vid, _child_Vid)
+"""
+    sizeVariantRec(vid, n_vid, vid_child_Vid)
+Get combined size of all child clones of a variant. \\
+`vid`:            variant id of parent \\
+`n_vid`:          vector of clone sizes indexed by variant id \\
+`vid_child_Vid`:  vector (indexed by variant id) where each element is a vector of that variant's children (given as their variant id's)
+"""
+function sizeVariantRec(vid, n_vid, vid_child_Vid)
     childSizes = 0
-    for child in _child_Vid[vid]
-        childSizes += sizeVariantRec(child, n_vid, _child_Vid)
+    for child in vid_child_Vid[vid]
+        childSizes += sizeVariantRec(child, n_vid, vid_child_Vid)
     end
     n_vid[vid] + childSizes
 end
 
-function getLowerCoordinateFromParent(parent, xL_vid, xU_vid, n_vid, _child_Vid)
+"""
+    getLowerCoordinateFromParent(parent, xL_vid, xU_vid, n_vid, vid_child_Vid)
+Get y-axis coordinate for the lower bound of all child clones of a parent clone. \\
+`parent`:   variant id (`vid`) of parent clone \\
+`xL_vid`:   vector of lower bounds in draw space indexed by variant id's (`vid`) \\
+`xU_vid`:   vector of upper bounds in draw space indexed by variant id's (`vid`) \\
+`n_vid`:    vector of clone sizes indexed by variant id \\
+`vid_child_Vid`: vector (indexed by variant id) where each element is a vector of that variant's children (given as their variant id's)
+"""
+function getLowerCoordinateFromParent(parent, xL_vid, xU_vid, n_vid, vid_child_Vid)
     Δparent = xU_vid[parent]-xL_vid[parent]
-    Δchild = sizeVariantRec(parent, n_vid, _child_Vid) - n_vid[parent]
-    xL_vid[parent] + (Δparent-Δchild)/2
+    Δchildren = sizeVariantRec(parent, n_vid, vid_child_Vid) - n_vid[parent]
+    xL_vid[parent] + (Δparent-Δchildren)/2
 end
 
-function setCoordinates!(parent, xL_vid, xU_vid, n_vid, _child_Vid)
-    x0 = getLowerCoordinateFromParent(parent, xL_vid, xU_vid, n_vid, _child_Vid)
-    for child in _child_Vid[parent]
+function setCoordinates!(parent, xL_vid, xU_vid, n_vid, vid_child_Vid)
+    x0 = getLowerCoordinateFromParent(parent, xL_vid, xU_vid, n_vid, vid_child_Vid)
+    for child in vid_child_Vid[parent]
         xL_vid[child] = x0
-        xU_vid[child] = x0 + sizeVariantRec(child, n_vid, _child_Vid)
-        x0 = xU_vid[child]
+        xU_vid[child] = x0 + sizeVariantRec(child, n_vid, vid_child_Vid)
+        x0 = xU_vid[child] # update x0 so next child has lower bound at current upper bound
     end
-    for child in _child_Vid[parent]
-        setCoordinates!(child, xL_vid, xU_vid, n_vid, _child_Vid)
+    for child in vid_child_Vid[parent]
+        setCoordinates!(child, xL_vid, xU_vid, n_vid, vid_child_Vid)
     end
 end
 
 """
-    mullerBounds(n_t_vid, _child_Vid)
+    mullerBounds(n_t_vid, vid_child_Vid)
 
 Return lower and upper bounds `xL_t_vid` and `xU_t_vid` of variant bands for creating a Muller plot. Takes two arguments:
     `n_t_vid`: two dimensional Array whose elements are variant clone sizes. The first dimension `_t` is the timepoints at which the measurements occured; the second dimension `_vid` identifies the variant (i.e. the variant id). The first index refers to the wild type.
-    `_child_Vid`: A nested array indexed by the variant id's. Its elements are 1D Vectors which contain the variant id's of each variant's children.
+    `vid_child_Vid`: A nested array indexed by the variant id's. Its elements are 1D Vectors which contain the variant id's of each variant's children.
 """
 function mullerBounds(n_t_vid::Array{T,2} where T<:Real, vid_child_Vid::Vector{Vector{V}} where V<:Integer)
     _t = 1:size(n_t_vid,1)
@@ -50,7 +66,8 @@ function mullerBounds(n_t_vid::Array{T,2} where T<:Real, vid_child_Vid::Vector{V
     xL_t_vid[:,1] .= 0
     xU_t_vid[:,1] .= 1
     for t in eachindex(_t)
-        setCoordinates!(1, (@view xL_t_vid[t,:]), (@view xU_t_vid[t,:]), n_t_vid[t,:], vid_child_Vid)
+        # recursively set upper and lower bound coordinates for each clone and all of its children
+        setCoordinates!(1, (@view xL_t_vid[t,:]), (@view xU_t_vid[t,:]), (@view n_t_vid[t,:]), vid_child_Vid)
     end
     return xL_t_vid, xU_t_vid
 end
@@ -79,32 +96,33 @@ function variantBirthTimes(n_t_vid)
 end
 
 function transformVidCoordinate(vidIn::Integer, vid1_vid2)
-    for (vid2, vid1) in enumerate(vid1_vid2)
-        if vid1==vidIn
-            return vid2
-        end
-    end
-    return nothing
+    return findfirst(vid1_vid2.==vidIn)
 end
 
 function reduceCloneSpace(vid_child_Vid, visible_vid::AbstractVector{Bool})
     nClones2 = sum(visible_vid)
-    _vid = range(0,length(visible_vid)-1)
-    childVid2_child_Vid2 = Vector{Vector{Int}}(undef, nClones2)
-    for (parentVid2, vid_child) in enumerate(vid_child_Vid[visible_vid])
-        childVid2_child = Int[]
+    _vid = range(1,length(visible_vid))
+    vid2_child_Vid2 = Vector{Vector{Int}}(undef, nClones2)
+    for (vid2, vid_child) in enumerate(vid_child_Vid[visible_vid])
+        vid2_child = Int[]
         for childVid in vid_child
+            if !visible_vid[childVid] continue end
             childVid2 = transformVidCoordinate(childVid, _vid[visible_vid])
-            isnothing(childVid2) && continue
-            push!(childVid2_child, childVid2)
+            push!(vid2_child, childVid2)
         end
-        childVid2_child_Vid2[parentVid2] = childVid2_child
+        vid2_child_Vid2[vid2] = vid2_child
+        if vid2==1 continue end
+        # if visible clone has invisible parent it will be missed. Find cases and set parent to wild type
+        visibleParent = false
+        for i in 1:vid2-1
+            visibleParent = visibleParent || in(vid2, vid2_child_Vid2[i])
+        end
+        if !visibleParent
+            push!(vid2_child_Vid2[1], vid2)
+        end
     end
-    return childVid2_child_Vid2
-end
-
-struct Variant
-    vid::Integer
+    println(vid2_child_Vid2)
+    return vid2_child_Vid2
 end
 
 end
